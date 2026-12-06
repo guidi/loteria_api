@@ -5,6 +5,7 @@ using Loteria.API.Service;
 using Loteria.API.Util;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
 using MySql.Data.MySqlClient;
 using Newtonsoft.Json;
 using System.Globalization;
@@ -18,13 +19,17 @@ namespace Loteria.API.Controllers
         private readonly ILogger<LoteriaController> _logger;
         private readonly ILoteriaService _loteriaService;
         private readonly LoteriaContext _loteriaContext;
+        private readonly IMemoryCache _cache;
+        private static readonly TimeSpan IntervaloConsultaSemDataProximoConcurso = TimeSpan.FromMinutes(15);
+        private static readonly TimeSpan IntervaloNovaTentativaAposFalha = TimeSpan.FromMinutes(2);
         private readonly String[] LoteriasPermitidas = new String[] { "megasena", "quina", "lotofacil", "lotomania", "duplasena", "timemania", "diadesorte", "federal", "loteca", "supersete", "maismilionaria" };
 
-        public LoteriaController(ILogger<LoteriaController> logger, ILoteriaService loteriaService, LoteriaContext loteriaContext)
+        public LoteriaController(ILogger<LoteriaController> logger, ILoteriaService loteriaService, LoteriaContext loteriaContext, IMemoryCache cache)
         {
             _logger = logger;
             _loteriaService = loteriaService;
             _loteriaContext = loteriaContext;
+            _cache = cache;
         }
 
         /// <summary>
@@ -71,10 +76,9 @@ namespace Loteria.API.Controllers
                     .FirstOrDefaultAsync();
 
                 // Pode ser que o último que temos no BD não seja o mais atualizado.
-                if (loteriaDoBD != null && loteriaDoBD.DataProximoConcurso != null)
+                if (loteriaDoBD != null)
                 {
-                    // Se a data do próximo concurso for menor ou igual a hoje, busca externamente.
-                    if (loteriaDoBD.DataProximoConcurso.Value.Date <= DateTime.Now.Date)
+                    if (DeveConsultarUltimoNaCaixa(loteriaDoBD))
                     {
                         try
                         {
@@ -87,10 +91,17 @@ namespace Loteria.API.Controllers
                                 "Falha ao atualizar o ultimo concurso da loteria {CodigoLoteria}. Retornando o dado em cache.",
                                 CodigoLoteria);
 
+                            // Sem a data do próximo concurso, uma falha não segura a próxima tentativa pelos 15 minutos inteiros.
+                            if (loteriaDoBD.DataProximoConcurso == null)
+                            {
+                                _cache.Set(ChaveUltimoSemProximoConcurso(CodigoLoteria), true, IntervaloNovaTentativaAposFalha);
+                            }
+
                             return Ok(DeserializarResultado(loteriaDoBD));
                         }
 
-                        if (DTODaLoteria != null && DTODaLoteria.numero != loteriaDoBD.Concurso)
+                        // Só um concurso mais novo que o do BD substitui o "ultimo".
+                        if (DTODaLoteria != null && DTODaLoteria.numero > loteriaDoBD.Concurso)
                         {
                             await SalvarLoteriaNoBD(DTODaLoteria, CodigoLoteria);
                             return Ok(DTODaLoteria);
@@ -126,6 +137,35 @@ namespace Loteria.API.Controllers
 
             await SalvarLoteriaNoBD(DTODaLoteria, CodigoLoteria);
             return Ok(DTODaLoteria);
+        }
+
+        /// <summary>
+        /// Diz se o "ultimo" deve ser conferido na Caixa antes de responder com o que está no BD.
+        /// </summary>
+        private Boolean DeveConsultarUltimoNaCaixa(Loteria.API.Entidade.Loteria loteriaDoBD)
+        {
+            // Com a data do próximo concurso: busca externamente a partir desse dia.
+            if (loteriaDoBD.DataProximoConcurso != null)
+            {
+                return loteriaDoBD.DataProximoConcurso.Value.Date <= DateTime.Now.Date;
+            }
+
+            // Sem a data (a Caixa manda "dataProximoConcurso" vazio na Federal): não há como saber
+            // quando sai o próximo, então confere na Caixa no máximo uma vez por intervalo, por loteria.
+            // A chave entra no cache antes da consulta, para requisições simultâneas não irem todas à Caixa.
+            String chave = ChaveUltimoSemProximoConcurso(loteriaDoBD.CodigoLoteria);
+            if (_cache.TryGetValue(chave, out _))
+            {
+                return false;
+            }
+
+            _cache.Set(chave, true, IntervaloConsultaSemDataProximoConcurso);
+            return true;
+        }
+
+        private static String ChaveUltimoSemProximoConcurso(String codigoLoteria)
+        {
+            return String.Concat("ultimo-sem-proximo:", codigoLoteria);
         }
 
         private async Task<Loteria.API.Entidade.Loteria> SalvarLoteriaNoBD(LoteriaDTO DTOLoteria, String CodigoLoteria)

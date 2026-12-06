@@ -11,7 +11,7 @@ namespace Loteria.API.Service
         private readonly HttpClient _httpClient;
         private readonly ILogger<LoteriaService> _logger;
 
-        private const String BASE_URL = "https://servicebus2.caixa.gov.br/portaldeloterias/api/";
+        private const String BASE_URL = "https://servicebus3.caixa.gov.br/portaldeloterias/api/";
 
         public LoteriaService(HttpClient httpClient, ILogger<LoteriaService> logger)
         {
