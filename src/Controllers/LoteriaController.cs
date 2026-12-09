@@ -20,16 +20,21 @@ namespace Loteria.API.Controllers
         private readonly ILoteriaService _loteriaService;
         private readonly LoteriaContext _loteriaContext;
         private readonly IMemoryCache _cache;
-        private static readonly TimeSpan IntervaloConsultaSemDataProximoConcurso = TimeSpan.FromMinutes(15);
-        private static readonly TimeSpan IntervaloNovaTentativaAposFalha = TimeSpan.FromMinutes(2);
+        private readonly ControleConsultasCaixa _controle;
+        private const String MensagemNaoEncontrada = "Loteria não foi encontrada para os parâmetros informados";
+        private static readonly TimeSpan IntervaloUltimo = TimeSpan.FromMinutes(2);
+        private static readonly TimeSpan IntervaloSemDataProximoConcurso = TimeSpan.FromMinutes(15);
+        private static readonly TimeSpan EsperaConcursoComFalha = TimeSpan.FromMinutes(10);
+        private static readonly TimeSpan EsperaConcursoInexistente = TimeSpan.FromHours(1);
         private readonly String[] LoteriasPermitidas = new String[] { "megasena", "quina", "lotofacil", "lotomania", "duplasena", "timemania", "diadesorte", "federal", "loteca", "supersete", "maismilionaria" };
 
-        public LoteriaController(ILogger<LoteriaController> logger, ILoteriaService loteriaService, LoteriaContext loteriaContext, IMemoryCache cache)
+        public LoteriaController(ILogger<LoteriaController> logger, ILoteriaService loteriaService, LoteriaContext loteriaContext, IMemoryCache cache, ControleConsultasCaixa controle)
         {
             _logger = logger;
             _loteriaService = loteriaService;
             _loteriaContext = loteriaContext;
             _cache = cache;
+            _controle = controle;
         }
 
         /// <summary>
@@ -63,109 +68,170 @@ namespace Loteria.API.Controllers
                 return BadRequest("A API não é compatível com a loteria informada.");
             }
 
-            Loteria.API.Entidade.Loteria? loteriaDoBD = null;
-            LoteriaDTO? DTODaLoteria = null;
-            Boolean EhUltimo = Concurso.ToUpper() == Constantes.ULTIMO;
-
-            if (EhUltimo)
+            if (Concurso.ToUpper() == Constantes.ULTIMO)
             {
-                // Se for o último concurso procuramos pelo com o maior número do concurso no BD.
-                loteriaDoBD = await _loteriaContext.Loterias
-                    .Where(x => x.CodigoLoteria == CodigoLoteria)
-                    .OrderByDescending(x => x.Concurso)
-                    .FirstOrDefaultAsync();
-
-                // Pode ser que o último que temos no BD não seja o mais atualizado.
-                if (loteriaDoBD != null)
-                {
-                    if (DeveConsultarUltimoNaCaixa(loteriaDoBD))
-                    {
-                        try
-                        {
-                            DTODaLoteria = await _loteriaService.ObterPelaLoteriaEConcurso(CodigoLoteria, Concurso);
-                        }
-                        catch (LoteriaApiException ex)
-                        {
-                            _logger.LogWarning(
-                                ex,
-                                "Falha ao atualizar o ultimo concurso da loteria {CodigoLoteria}. Retornando o dado em cache.",
-                                CodigoLoteria);
-
-                            // Sem a data do próximo concurso, uma falha não segura a próxima tentativa pelos 15 minutos inteiros.
-                            if (loteriaDoBD.DataProximoConcurso == null)
-                            {
-                                _cache.Set(ChaveUltimoSemProximoConcurso(CodigoLoteria), true, IntervaloNovaTentativaAposFalha);
-                            }
-
-                            return Ok(DeserializarResultado(loteriaDoBD));
-                        }
-
-                        // Só um concurso mais novo que o do BD substitui o "ultimo".
-                        if (DTODaLoteria != null && DTODaLoteria.numero > loteriaDoBD.Concurso)
-                        {
-                            await SalvarLoteriaNoBD(DTODaLoteria, CodigoLoteria);
-                            return Ok(DTODaLoteria);
-                        }
-                    }
-                }
-            }
-            else
-            {
-                // Se o usuário não quiser o último concurso, procuramos no BD e caso não exista, buscamos na API externa.
-                Int32 ConcursoInt;
-                Int32.TryParse(Concurso, out ConcursoInt);
-                loteriaDoBD = await _loteriaContext.Loterias
-                    .Where(x => x.CodigoLoteria == CodigoLoteria && x.Concurso == ConcursoInt)
-                    .FirstOrDefaultAsync();
+                return await ObterUltimo(CodigoLoteria);
             }
 
+            if (!Int32.TryParse(Concurso, NumberStyles.None, CultureInfo.InvariantCulture, out Int32 numero) || numero <= 0)
+            {
+                return NotFound(MensagemNaoEncontrada);
+            }
+
+            return await ObterPorNumero(CodigoLoteria, numero);
+        }
+
+        private async Task<IActionResult> ObterUltimo(String codigoLoteria)
+        {
+            var ultimoDoBD = await ObterUltimoDoBD(codigoLoteria);
+            var (concursoNovo, _) = await BuscarConcursoNovo(codigoLoteria, ultimoDoBD);
+
+            if (concursoNovo != null)
+            {
+                return Ok(concursoNovo);
+            }
+
+            if (ultimoDoBD != null)
+            {
+                return Ok(DeserializarResultado(ultimoDoBD));
+            }
+
+            throw CriarErroCaixaIndisponivel();
+        }
+
+        private async Task<IActionResult> ObterPorNumero(String codigoLoteria, Int32 numero)
+        {
+            var loteriaDoBD = await ObterLoteriaDoBD(codigoLoteria, numero);
             if (loteriaDoBD != null)
             {
                 return Ok(DeserializarResultado(loteriaDoBD));
             }
 
-            // Se não achou no BD, pega na API externa.
-            if (DTODaLoteria == null)
+            // Concurso acima do último do BD: em vez de perguntar por ele à Caixa (que dá erro 500 enquanto
+            // não há sorteio), confere o último, dentro do mesmo limite de consultas do "ultimo".
+            var ultimoDoBD = await ObterUltimoDoBD(codigoLoteria);
+            if (ultimoDoBD != null && numero > ultimoDoBD.Concurso)
             {
-                DTODaLoteria = await _loteriaService.ObterPelaLoteriaEConcurso(CodigoLoteria, Concurso);
+                var (concursoNovo, bdEmDia) = await BuscarConcursoNovo(codigoLoteria, ultimoDoBD);
+                if (concursoNovo != null && concursoNovo.numero == numero)
+                {
+                    return Ok(concursoNovo);
+                }
+
+                if (numero > (concursoNovo?.numero ?? ultimoDoBD.Concurso))
+                {
+                    return bdEmDia
+                        ? NotFound("O concurso informado ainda não foi sorteado ou divulgado.")
+                        : throw CriarErroCaixaIndisponivel();
+                }
             }
 
-            if (DTODaLoteria == null)
+            // Concurso antigo que falta no BD. Se a Caixa acabou de não responder por ele, não insiste.
+            String chave = String.Concat("concurso-indisponivel:", codigoLoteria, ":", numero);
+            if (_cache.TryGetValue(chave, out Boolean naoExiste))
             {
-                return NotFound("Loteria não foi encontrada para os parâmetros informados");
+                return naoExiste ? NotFound(MensagemNaoEncontrada) : throw CriarErroCaixaIndisponivel();
             }
 
-            await SalvarLoteriaNoBD(DTODaLoteria, CodigoLoteria);
-            return Ok(DTODaLoteria);
+            if (!_controle.TentarReservarConcursoAntigo())
+            {
+                throw CriarErroCaixaIndisponivel();
+            }
+
+            LoteriaDTO? dto;
+            try
+            {
+                dto = await _loteriaService.ObterPelaLoteriaEConcurso(codigoLoteria, numero.ToString(CultureInfo.InvariantCulture));
+            }
+            catch (LoteriaApiException)
+            {
+                // Na pausa geral a falha não é deste concurso.
+                if (!_controle.EstaPausado)
+                {
+                    _cache.Set(chave, false, EsperaConcursoComFalha);
+                }
+
+                throw;
+            }
+
+            if (dto == null)
+            {
+                _cache.Set(chave, true, EsperaConcursoInexistente);
+                return NotFound(MensagemNaoEncontrada);
+            }
+
+            await SalvarLoteriaNoBD(dto, codigoLoteria);
+            return Ok(dto);
         }
 
         /// <summary>
-        /// Diz se o "ultimo" deve ser conferido na Caixa antes de responder com o que está no BD.
+        /// Confere na Caixa se há concurso mais novo que o último do BD, respeitando o limite de consultas.
         /// </summary>
-        private Boolean DeveConsultarUltimoNaCaixa(Loteria.API.Entidade.Loteria loteriaDoBD)
+        /// <returns>O concurso novo, já gravado, e se dá para afirmar que o BD está em dia.</returns>
+        private async Task<(LoteriaDTO? ConcursoNovo, Boolean BDEmDia)> BuscarConcursoNovo(
+            String codigoLoteria,
+            Loteria.API.Entidade.Loteria? ultimoDoBD)
         {
-            // Com a data do próximo concurso: busca externamente a partir desse dia.
-            if (loteriaDoBD.DataProximoConcurso != null)
+            // Antes do dia do próximo sorteio não existe concurso novo.
+            if (ultimoDoBD?.DataProximoConcurso != null
+                && ultimoDoBD.DataProximoConcurso.Value.Date > _controle.HojeEmBrasilia)
             {
-                return loteriaDoBD.DataProximoConcurso.Value.Date <= DateTime.Now.Date;
+                return (null, true);
             }
 
-            // Sem a data (a Caixa manda "dataProximoConcurso" vazio na Federal): não há como saber
-            // quando sai o próximo, então confere na Caixa no máximo uma vez por intervalo, por loteria.
-            // A chave entra no cache antes da consulta, para requisições simultâneas não irem todas à Caixa.
-            String chave = ChaveUltimoSemProximoConcurso(loteriaDoBD.CodigoLoteria);
-            if (_cache.TryGetValue(chave, out _))
+            if (!_controle.TentarReservarUltimo(codigoLoteria, out Boolean ultimaConsultaOk))
             {
-                return false;
+                return (null, ultimaConsultaOk);
             }
 
-            _cache.Set(chave, true, IntervaloConsultaSemDataProximoConcurso);
-            return true;
+            LoteriaDTO? dto = null;
+            try
+            {
+                dto = await _loteriaService.ObterPelaLoteriaEConcurso(codigoLoteria, Constantes.ULTIMO);
+            }
+            catch (LoteriaApiException ex)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "Falha ao atualizar o ultimo concurso da loteria {CodigoLoteria}.",
+                    codigoLoteria);
+            }
+
+            if (dto == null)
+            {
+                _controle.RegistrarFalhaUltimo(codigoLoteria);
+                return (null, false);
+            }
+
+            // Só um concurso mais novo que o do BD substitui o "ultimo".
+            LoteriaDTO? concursoNovo = null;
+            if (ultimoDoBD == null || dto.numero > ultimoDoBD.Concurso)
+            {
+                await SalvarLoteriaNoBD(dto, codigoLoteria);
+                concursoNovo = dto;
+            }
+
+            // A Caixa manda "dataProximoConcurso" vazio na Federal: sem saber o dia do sorteio, confere menos vezes.
+            _controle.RegistrarSucessoUltimo(
+                codigoLoteria,
+                String.IsNullOrEmpty(dto.dataProximoConcurso) ? IntervaloSemDataProximoConcurso : IntervaloUltimo);
+
+            return (concursoNovo, true);
         }
 
-        private static String ChaveUltimoSemProximoConcurso(String codigoLoteria)
+        private Task<Loteria.API.Entidade.Loteria?> ObterUltimoDoBD(String codigoLoteria)
         {
-            return String.Concat("ultimo-sem-proximo:", codigoLoteria);
+            return _loteriaContext.Loterias
+                .AsNoTracking()
+                .Where(x => x.CodigoLoteria == codigoLoteria)
+                .OrderByDescending(x => x.Concurso)
+                .FirstOrDefaultAsync();
+        }
+
+        private static ExternalLotteryServiceUnavailableException CriarErroCaixaIndisponivel()
+        {
+            return new ExternalLotteryServiceUnavailableException(
+                "Nao foi possivel consultar a API externa da loteria neste momento. Tente novamente em alguns minutos.");
         }
 
         private async Task<Loteria.API.Entidade.Loteria> SalvarLoteriaNoBD(LoteriaDTO DTOLoteria, String CodigoLoteria)
