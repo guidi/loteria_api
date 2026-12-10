@@ -25,6 +25,8 @@ namespace Loteria.API
 
             builder.Services.AddControllers();
             builder.Services.AddMemoryCache();
+            builder.Services.AddSingleton(TimeProvider.System);
+            builder.Services.AddSingleton<ControleConsultasCaixa>();
             builder.Services.AddProblemDetails();
             builder.Services.AddEndpointsApiExplorer();
             builder.Services.AddSwaggerGen();

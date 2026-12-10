@@ -10,17 +10,25 @@ namespace Loteria.API.Service
     {
         private readonly HttpClient _httpClient;
         private readonly ILogger<LoteriaService> _logger;
+        private readonly ControleConsultasCaixa _controle;
 
         private const String BASE_URL = "https://servicebus3.caixa.gov.br/portaldeloterias/api/";
 
-        public LoteriaService(HttpClient httpClient, ILogger<LoteriaService> logger)
+        public LoteriaService(HttpClient httpClient, ILogger<LoteriaService> logger, ControleConsultasCaixa controle)
         {
             _httpClient = httpClient;
             _logger = logger;
+            _controle = controle;
         }
 
         public async Task<LoteriaDTO?> ObterPelaLoteriaEConcurso(String Loteria, String Concurso)
         {
+            if (_controle.EstaPausado)
+            {
+                throw new ExternalLotteryServiceUnavailableException(
+                    "A consulta a API externa da loteria esta pausada por alguns minutos.");
+            }
+
             String url = (!String.IsNullOrEmpty(Concurso) && Concurso.ToUpper() == Constantes.ULTIMO)
                 ? String.Concat(BASE_URL, Loteria)
                 : String.Concat(BASE_URL, Loteria, "/", Concurso);
@@ -92,6 +100,19 @@ namespace Loteria.API.Service
                 || httpResponseMessage.StatusCode == HttpStatusCode.BadRequest)
             {
                 return null;
+            }
+
+            if (httpResponseMessage.StatusCode == HttpStatusCode.TooManyRequests
+                || httpResponseMessage.StatusCode == HttpStatusCode.Forbidden)
+            {
+                TimeSpan? pausa = _controle.RegistrarBloqueio(httpResponseMessage.Headers.RetryAfter?.Delta);
+                if (pausa != null)
+                {
+                    _logger.LogWarning(
+                        "A Caixa limitou as chamadas (status {StatusCode}). Consultas pausadas por {MinutosPausa} minutos.",
+                        (int)httpResponseMessage.StatusCode,
+                        pausa.Value.TotalMinutes);
+                }
             }
 
             _logger.LogWarning(
